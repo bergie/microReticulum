@@ -269,6 +269,23 @@ DestinationEntry empty_destination_entry;
 	_packet_hash_store.set_max_recs(_hashlist_maxsize);
 	_discovery_pr_tags.max_size(_max_pr_tags);
 
+#if defined(RNS_USE_FS) && RNS_PERSIST_KNOWN_DESTINATIONS
+	// Initialize the destination stamp store regardless of transport
+	// mode: leaf nodes announce too, and re-mining announce stamps
+	// after every boot is far more costly than persisting them.
+	// This has to come before the destinations created below, because a
+	// destination looks for its stamp once, when it is constructed.
+	if (Utilities::OS::get_filesystem()) {
+		// CBA Must pass time offset into microStore for accurate timestamps on devices without a real-time clock
+#if defined(ARDUINO)
+		microStore::set_time_offset(Utilities::OS::getTimeOffset() / 1000);
+#endif
+		TRACE("Initializing destination stamp store...");
+		Identity::_stamp_store.init(Utilities::OS::get_filesystem(), "./stamps/", false,
+			RNS_DESTINATION_STAMPS_SEGMENT_SIZE, RNS_DESTINATION_STAMPS_SEGMENT_COUNT);
+	}
+#endif // RNS_USE_FS && RNS_PERSIST_KNOWN_DESTINATIONS
+
 	try {
 		// Initialize time-based variables *after* time offset update
 		_jobs_last_run = OS::time();
@@ -388,21 +405,6 @@ DestinationEntry empty_destination_entry;
 	}
 
 	_jobs_running = false;
-
-#if defined(RNS_USE_FS) && RNS_PERSIST_KNOWN_DESTINATIONS
-	// Initialize the destination stamp store regardless of transport
-	// mode: leaf nodes announce too, and re-mining announce stamps
-	// after every boot is far more costly than persisting them
-	if (Utilities::OS::get_filesystem()) {
-		// CBA Must pass time offset into microStore for accurate timestamps on devices without a real-time clock
-#if defined(ARDUINO)
-		microStore::set_time_offset(Utilities::OS::getTimeOffset() / 1000);
-#endif
-		TRACE("Initializing destination stamp store...");
-		Identity::_stamp_store.init(Utilities::OS::get_filesystem(), "./stamps/", false,
-			RNS_DESTINATION_STAMPS_SEGMENT_SIZE, RNS_DESTINATION_STAMPS_SEGMENT_COUNT);
-	}
-#endif // RNS_USE_FS && RNS_PERSIST_KNOWN_DESTINATIONS
 
 	// Start job loops
 	// CBA Threading
@@ -4567,13 +4569,17 @@ static void remote_path_pack_rate_entry(MsgPack::Packer& p,
 				// (dst_hash|tid|tag|ext), where the extension payload is
 				// the marker, flags and a detached stamp
 				bool stamp_ok = false;
+				Bytes received_stamp;
 				if (Type::Transport::STAMPS_ENABLED) {
 					if (data.size() == Type::Identity::TRUNCATED_HASHLENGTH/8*3 + 2 + Type::Identity::STAMPLENGTH) {
 						Bytes ext_payload = data.right(2 + Type::Identity::STAMPLENGTH);
 						if (ext_payload.data()[0] == Type::Identity::EXTPAYLOADMARKER) {
 							Bytes stamp = ext_payload.mid(2);
 							stamp_ok = Cryptography::Stamps::stamp_valid(stamp, stamp_pr_cost(), destination_hash + tag_bytes);
-							if (!stamp_ok) {
+							if (stamp_ok) {
+								received_stamp = stamp;
+							}
+							else {
 								DEBUGF("Invalid or insufficient path request stamp for %s", destination_hash.toHex().c_str());
 							}
 						}
@@ -4597,6 +4603,13 @@ static void remote_path_pack_rate_entry(MsgPack::Packer& p,
 					// CBA ACCUMULATES
 					_discovery_pr_tags.insert(unique_tag);
 
+					// If this request is passed on, it goes out with the
+					// same tag, so the requester's stamp still covers it.
+					// Lend it to request_path() for the duration, as the
+					// reference passes ext_payload along; mining another
+					// can take longer than the requester waits.
+					bool lent = received_stamp && _pr_stamp_cache.insert({unique_tag, received_stamp}).second;
+
 					path_request(
 						destination_hash,
 						from_local_client(packet),
@@ -4604,6 +4617,8 @@ static void remote_path_pack_rate_entry(MsgPack::Packer& p,
 						requesting_transport_instance,
 						tag_bytes
 					);
+
+					if (lent) _pr_stamp_cache.erase(unique_tag);
 				}
 				else {
 					DEBUGF("Ignoring duplicate path request for %s with tag %s", destination_hash.toHex().c_str(), unique_tag.toHex().c_str());
